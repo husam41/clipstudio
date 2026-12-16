@@ -1,0 +1,5 @@
+Flask
+flask-cors
+yt-dlp
+faster-whisper
+av<19

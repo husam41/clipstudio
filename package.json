@@ -1,0 +1,14 @@
+{
+  "name": "clip-studio",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": [
+    "frontend"
+  ],
+  "scripts": {
+    "start": "concurrently --kill-others --names backend,frontend --prefix-colors blue,magenta \"./.venv/bin/python backend/app.py\" \"npm run dev --workspace frontend -- --host 127.0.0.1\""
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
