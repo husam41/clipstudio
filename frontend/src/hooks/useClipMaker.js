@@ -1,23 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { cancelClipJob, clipUrl, getJobStatus, sourceDownloadUrl, startClipJob } from '../services/api.js';
+import { cancelClipJob, clipUrl, getJobStatus, sourceDownloadUrl, startClipJob, uploadClipJob } from '../services/api.js';
 
 function sourceTitle(url) {
   try {
     return new URL(url).hostname.replace(/^www\./, '');
   } catch {
-    return 'New video clip';
+    return url.replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '') || 'Uploaded video';
   }
 }
 
 export default function useClipMaker(onClipReady) {
   const [url, setUrl] = useState('');
+  const [lengthChoice, setLengthChoice] = useState('30');
+  const [customSeconds, setCustomSeconds] = useState(30);
+  const [aspect, setAspect] = useState('vertical');
+  const [framing, setFraming] = useState('fit');
   const [jobId, setJobId] = useState(null);
   const [status, setStatus] = useState(null);
   const [error, setError] = useState('');
   const [cancelling, setCancelling] = useState(false);
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [currentClip, setCurrentClip] = useState(null);
   const onClipReadyRef = useRef(onClipReady);
   const sourceUrlRef = useRef('');
+  const uploadRequestRef = useRef(null);
+  const uploadCancelledRef = useRef(false);
 
   useEffect(() => {
     onClipReadyRef.current = onClipReady;
@@ -71,23 +80,54 @@ export default function useClipMaker(onClipReady) {
 
   const makeClip = useCallback(async () => {
     const sourceUrl = url.trim();
-    if (!sourceUrl || jobId) return;
+    const clipSettings = {
+      clip_seconds: lengthChoice === 'custom' ? Number(customSeconds) : Number(lengthChoice),
+      aspect,
+      framing,
+    };
+    if ((!selectedFile && !sourceUrl) || jobId || uploading) return;
     setError('');
     setCurrentClip(null);
     setStatus(null);
     setCancelling(false);
-    sourceUrlRef.current = sourceUrl;
+    setUploadProgress(0);
+    uploadCancelledRef.current = false;
+    sourceUrlRef.current = selectedFile ? selectedFile.name : sourceUrl;
 
     try {
-      const result = await startClipJob(sourceUrl);
+      let result;
+      if (selectedFile) {
+        setUploading(true);
+        result = await uploadClipJob(
+          selectedFile,
+          clipSettings,
+          setUploadProgress,
+          (request) => { uploadRequestRef.current = request; },
+        );
+        uploadRequestRef.current = null;
+        setUploading(false);
+      } else {
+        result = await startClipJob(sourceUrl, clipSettings);
+      }
       setStatus({ state: result.state, stage: result.stage, progress: result.progress, message: 'Queued.' });
       setJobId(result.id);
     } catch (startError) {
-      setError(startError.message || 'Could not start the clip job.');
+      uploadRequestRef.current = null;
+      setUploading(false);
+      if (!uploadCancelledRef.current) setError(startError.message || 'Could not start the clip job.');
     }
-  }, [jobId, url]);
+  }, [aspect, customSeconds, framing, jobId, lengthChoice, selectedFile, uploading, url]);
 
   const cancelJob = useCallback(async () => {
+    if (uploading && !cancelling) {
+      uploadCancelledRef.current = true;
+      setCancelling(true);
+      uploadRequestRef.current?.abort();
+      setUploading(false);
+      setCancelling(false);
+      setError('Upload cancelled.');
+      return;
+    }
     if (!jobId || cancelling) return;
     setCancelling(true);
     setError('');
@@ -98,7 +138,7 @@ export default function useClipMaker(onClipReady) {
       setError(cancelError.message || 'Could not cancel this job.');
       setCancelling(false);
     }
-  }, [cancelling, jobId]);
+  }, [cancelling, jobId, uploading]);
 
   const selectClip = useCallback((clip) => {
     setCurrentClip(clip);
@@ -108,12 +148,29 @@ export default function useClipMaker(onClipReady) {
   return {
     url,
     setUrl,
+    lengthChoice,
+    setLengthChoice,
+    customSeconds,
+    setCustomSeconds,
+    aspect,
+    setAspect,
+    framing,
+    setFraming,
+    clipSettings: {
+      clip_seconds: lengthChoice === 'custom' ? Number(customSeconds) : Number(lengthChoice),
+      aspect,
+      framing,
+    },
+    selectedFile,
+    setSelectedFile,
+    uploading,
+    uploadProgress,
     jobId,
     status,
     error,
     cancelling,
     currentClip,
-    isRunning: Boolean(jobId),
+    isRunning: Boolean(jobId) || uploading,
     makeClip,
     cancelJob,
     selectClip,

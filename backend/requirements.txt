@@ -3,3 +3,5 @@ flask-cors
 yt-dlp
 faster-whisper
 av<19
+mediapipe==0.10.21
+opencv-python-headless

@@ -6,13 +6,41 @@ async function readJson(response) {
   return data;
 }
 
-export async function startClipJob(url) {
+export async function startClipJob(url, options) {
   const response = await fetch('/api/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
+    body: JSON.stringify({ url, ...options }),
   });
   return readJson(response);
+}
+
+export function uploadClipJob(file, options, onProgress, onRequest) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    const formData = new FormData();
+    formData.append('file', file);
+    Object.entries(options).forEach(([key, value]) => formData.append(key, value));
+
+    request.open('POST', '/api/upload');
+    request.upload.addEventListener('progress', (event) => {
+      if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
+    });
+    request.addEventListener('load', () => {
+      let data = {};
+      try {
+        data = JSON.parse(request.responseText);
+      } catch {
+        // The server may return a non-JSON error page.
+      }
+      if (request.status >= 200 && request.status < 300) resolve(data);
+      else reject(new Error(data.error || data.message || `Request failed (${request.status}).`));
+    });
+    request.addEventListener('error', () => reject(new Error('The video upload failed. Check your connection and try again.')));
+    request.addEventListener('abort', () => reject(new Error('Upload cancelled.')));
+    onRequest?.(request);
+    request.send(formData);
+  });
 }
 
 export async function getJobStatus(jobId) {

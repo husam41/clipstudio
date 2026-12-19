@@ -28,11 +28,11 @@ export default function App() {
       <main id="top" className="relative mx-auto mt-10 grid max-w-5xl gap-5 lg:mt-16 lg:grid-cols-[minmax(0,1.05fr)_minmax(320px,.75fr)] lg:items-start">
         <div className="space-y-5">
           <HeroIntro />
-          <CreateClipCard url={clipMaker.url} setUrl={clipMaker.setUrl} onSubmit={clipMaker.makeClip} disabled={clipMaker.isRunning} />
+          <CreateClipCard url={clipMaker.url} setUrl={clipMaker.setUrl} file={clipMaker.selectedFile} setFile={clipMaker.setSelectedFile} lengthChoice={clipMaker.lengthChoice} setLengthChoice={clipMaker.setLengthChoice} customSeconds={clipMaker.customSeconds} setCustomSeconds={clipMaker.setCustomSeconds} aspect={clipMaker.aspect} setAspect={clipMaker.setAspect} framing={clipMaker.framing} setFraming={clipMaker.setFraming} onSubmit={clipMaker.makeClip} disabled={clipMaker.isRunning} />
           <ErrorMessage message={clipMaker.error} />
-          {clipMaker.isRunning && <ProgressCard status={clipMaker.status} onCancel={clipMaker.cancelJob} cancelling={clipMaker.cancelling} />}
+          {clipMaker.isRunning && <ProgressCard status={clipMaker.uploading ? { stage: 'uploading', progress: clipMaker.uploadProgress, message: `Uploading video: ${clipMaker.uploadProgress}%` } : clipMaker.status} settings={clipMaker.clipSettings} onCancel={clipMaker.cancelJob} cancelling={clipMaker.cancelling} />}
           {clipMaker.currentClip && <ClipPlayer clip={clipMaker.currentClip} />}
-          <p className="px-1 text-[10px] leading-5 text-slate-600">By creating a clip, you confirm you have permission to use the linked video.</p>
+          <p className="px-1 text-[10px] leading-5 text-slate-600">By creating a clip, you confirm you have permission to use the video.</p>
         </div>
 
         <div className="space-y-5 lg:pt-1">

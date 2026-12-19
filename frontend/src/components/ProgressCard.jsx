@@ -1,14 +1,18 @@
-import { Check, Circle, Download, LoaderCircle, Scissors, Sparkles, Subtitles, X } from 'lucide-react';
+import { Check, Circle, Download, FileVideo2, LoaderCircle, Scissors, Sparkles, Subtitles, X } from 'lucide-react';
 
 const stages = [
+  { id: 'uploading', label: 'Uploading', icon: FileVideo2 },
   { id: 'downloading', label: 'Downloading', icon: Download },
   { id: 'transcribing', label: 'Transcribing', icon: Subtitles },
   { id: 'picking', label: 'Finding the moment', icon: Sparkles },
   { id: 'cutting', label: 'Rendering clip', icon: Scissors },
 ];
 
-export default function ProgressCard({ status, onCancel, cancelling }) {
-  const activeIndex = stages.findIndex((stage) => stage.id === status?.stage);
+const aspectLabels = { vertical: 'Vertical 9:16', square: 'Square 1:1', portrait: 'Portrait 4:5', landscape: 'Landscape 16:9' };
+
+export default function ProgressCard({ status, settings, onCancel, cancelling }) {
+  const visibleStages = status?.stage === 'uploading' ? stages.slice(0, 1) : stages.slice(1);
+  const activeIndex = visibleStages.findIndex((stage) => stage.id === status?.stage);
   const progress = Math.max(0, Math.min(100, Number(status?.progress) || 0));
 
   return (
@@ -16,7 +20,7 @@ export default function ProgressCard({ status, onCancel, cancelling }) {
       <div className="mb-5 flex items-start justify-between gap-4">
         <div>
           <div className="eyebrow mb-2">IN PROGRESS</div>
-          <h2 className="text-lg font-semibold tracking-tight text-white">Making your clip</h2>
+          <h2 className="text-lg font-semibold tracking-tight text-white">{status?.stage === 'uploading' ? 'Uploading your video' : 'Making your clip'}</h2>
           <p className="mt-1 text-sm text-slate-400">{status?.message || 'Getting things ready…'}</p>
         </div>
         <div className="progress-number">{Math.round(progress)}<span>%</span></div>
@@ -26,8 +30,16 @@ export default function ProgressCard({ status, onCancel, cancelling }) {
         <div className="progress-fill" style={{ width: `${progress}%` }} />
       </div>
 
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        {stages.map((stage, index) => {
+      {settings && (
+        <div className="mb-4 flex flex-wrap gap-2">
+          <span className="settings-chip">{settings.clip_seconds}s</span>
+          <span className="settings-chip">{aspectLabels[settings.aspect]}</span>
+          <span className="settings-chip">{settings.framing === 'follow' ? 'Follow speaker' : 'Fit whole video'}</span>
+        </div>
+      )}
+
+      <div className={`grid grid-cols-2 gap-2 ${visibleStages.length === 1 ? 'sm:grid-cols-1' : 'sm:grid-cols-4'}`}>
+        {visibleStages.map((stage, index) => {
           const Icon = index < activeIndex ? Check : index === activeIndex ? LoaderCircle : Circle;
           const state = index < activeIndex ? 'complete' : index === activeIndex ? 'active' : 'waiting';
           return (
