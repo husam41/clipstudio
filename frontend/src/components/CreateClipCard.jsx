@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Clapperboard } from 'lucide-react';
 import UrlForm from './UrlForm.jsx';
 
-export default function CreateClipCard({ url, setUrl, file, setFile, lengthChoice, setLengthChoice, customSeconds, setCustomSeconds, aspect, setAspect, framing, setFraming, onSubmit, disabled }) {
+export default function CreateClipCard({ url, setUrl, file, setFile, lengthChoice, setLengthChoice, customSeconds, setCustomSeconds, aspect, setAspect, framing, setFraming, onSubmit, onDownloadSubmit, disabled }) {
   const [dragging, setDragging] = useState(false);
 
   function handleDrop(event) {
@@ -32,7 +32,7 @@ export default function CreateClipCard({ url, setUrl, file, setFile, lengthChoic
           <p className="mt-0.5 text-xs text-slate-500">Paste a public link or drop a video file to get started</p>
         </div>
       </div>
-      <UrlForm url={url} setUrl={setUrl} file={file} setFile={setFile} lengthChoice={lengthChoice} setLengthChoice={setLengthChoice} customSeconds={customSeconds} setCustomSeconds={setCustomSeconds} aspect={aspect} setAspect={setAspect} framing={framing} setFraming={setFraming} onSubmit={onSubmit} disabled={disabled} />
+      <UrlForm url={url} setUrl={setUrl} file={file} setFile={setFile} lengthChoice={lengthChoice} setLengthChoice={setLengthChoice} customSeconds={customSeconds} setCustomSeconds={setCustomSeconds} aspect={aspect} setAspect={setAspect} framing={framing} setFraming={setFraming} onSubmit={onSubmit} onDownloadSubmit={onDownloadSubmit} disabled={disabled} />
     </section>
   );
 }

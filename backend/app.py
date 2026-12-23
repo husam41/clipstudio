@@ -1,9 +1,11 @@
 import json
 import math
+import mimetypes
 import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
@@ -44,6 +46,24 @@ jobs = {}
 jobs_lock = threading.Lock()
 model = None
 model_lock = threading.Lock()
+
+
+def cleanup_expired_files():
+    while True:
+        cutoff = time.time() - 60 * 60
+        try:
+            for path in OUT.iterdir():
+                try:
+                    if (path.is_file() or path.is_symlink()) and path.stat().st_mtime < cutoff:
+                        path.unlink(missing_ok=True)
+                except OSError:
+                    app.logger.exception("Failed to remove expired media file %s", path)
+        except OSError:
+            app.logger.exception("Could not scan media directory for expired files")
+        time.sleep(60)
+
+
+threading.Thread(target=cleanup_expired_files, daemon=True).start()
 
 HOOK = {"secret", "never", "nobody", "everyone", "truth", "mistake", "stop", "wait", "imagine", "why", "how", "biggest", "worst", "best", "shocking", "crazy", "insane", "unbelievable", "warning", "changed"}
 EMO = {"love", "hate", "afraid", "scared", "amazing", "incredible", "terrible", "angry", "cried", "laughed", "died", "won", "lost", "dream", "proud", "sorry", "thank", "wow"}
@@ -347,6 +367,81 @@ def transcribe(job, src, duration):
         return output
 
 
+def download_work(job_id, url=None, uploaded_path=None):
+    with jobs_lock:
+        job = jobs[job_id]
+
+    try:
+        if uploaded_path is not None:
+            dst = OUT / f"{job_id}_full{uploaded_path.suffix.lower()}"
+            check_cancelled(job)
+            uploaded_path.rename(dst)
+            uploaded_path = None
+        else:
+            dst = OUT / f"{job_id}_full.mp4"
+            set_progress(job, "downloading", 0, "Downloading the full video...")
+
+            def update_download(output_line):
+                if not output_line.startswith("download:"):
+                    return
+                parts = output_line.removeprefix("download:").strip().split("|", 2)
+                try:
+                    progress = float(parts[0].strip().rstrip("%"))
+                except (IndexError, ValueError):
+                    return
+                with job["lock"]:
+                    job.update(
+                        speed=parts[1].strip() if len(parts) > 1 and parts[1].strip() else None,
+                        time_left=parts[2].strip() if len(parts) > 2 and parts[2].strip() else None,
+                    )
+                set_progress(job, "downloading", progress, f"Downloading: {progress:.1f}%")
+
+            run_process(
+                job,
+                [
+                    "yt-dlp",
+                    "--js-runtimes", "node",
+                    "-f", "bv*[height<=1080]+ba/b[height<=1080]",
+                    "--merge-output-format", "mp4",
+                    "--newline",
+                    "--progress-template", "download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+                    "-o", str(dst),
+                    url,
+                ],
+                on_output=update_download,
+            )
+
+        check_cancelled(job)
+        if not dst.is_file():
+            raise RuntimeError("The downloaded video could not be found.")
+        with job["lock"]:
+            job.update(
+                state="done",
+                stage="done",
+                progress=100.0,
+                file=dst.name,
+                file_size=dst.stat().st_size,
+                speed=None,
+                time_left=None,
+                message="Full video ready.",
+            )
+    except JobCancelled:
+        cleanup_files(job_id)
+        with job["lock"]:
+            job.update(state="cancelled", stage="cancelled", message="Job cancelled.")
+    except Exception as exc:
+        cleanup_files(job_id)
+        app.logger.exception("Download job %s failed", job_id)
+        with job["lock"]:
+            job.update(state="error", stage="error", message=str(exc) or "Download job failed.")
+    finally:
+        if uploaded_path is not None:
+            try:
+                uploaded_path.unlink(missing_ok=True)
+            except OSError:
+                app.logger.exception("Failed to remove uploaded video %s", uploaded_path)
+
+
 def work(job_id, url=None, uploaded_path=None):
     with jobs_lock:
         job = jobs[job_id]
@@ -524,6 +619,7 @@ def start():
     job_id = uuid.uuid4().hex[:12]
     job = {
         "id": job_id,
+        "kind": "clip",
         "state": "running",
         "stage": "downloading",
         "progress": 0.0,
@@ -570,6 +666,7 @@ def upload():
 
     job = {
         "id": job_id,
+        "kind": "clip",
         "state": "running",
         "stage": "transcribing",
         "progress": 0.0,
@@ -589,6 +686,63 @@ def upload():
     return jsonify(id=job_id, state="running", stage="transcribing", progress=0.0), 202
 
 
+@app.route("/api/download", methods=["POST"])
+def download_video():
+    job_id = uuid.uuid4().hex[:12]
+    uploaded_path = None
+    url = None
+
+    if request.files:
+        video = request.files.get("file")
+        if video is None or not video.filename:
+            return jsonify(error="Choose a video file to upload."), 400
+        extension = Path(video.filename).suffix.lower()
+        if extension not in ALLOWED_UPLOAD_EXTENSIONS:
+            allowed = ", ".join(sorted(ext.lstrip(".") for ext in ALLOWED_UPLOAD_EXTENSIONS))
+            return jsonify(error=f"Unsupported video type. Choose one of: {allowed}."), 415
+        uploaded_path = OUT / f"{job_id}_{uuid.uuid4().hex}_download{extension}"
+        try:
+            video.save(uploaded_path)
+        except OSError:
+            uploaded_path.unlink(missing_ok=True)
+            app.logger.exception("Could not save uploaded video for download job %s", job_id)
+            return jsonify(error="The video could not be saved. Please try again."), 500
+        stage = "uploading"
+        message = "Upload complete. Preparing your full video..."
+    else:
+        if not request.is_json:
+            return jsonify(error="Content-Type must be application/json or multipart/form-data."), 415
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            data = {}
+        url = data.get("url", "").strip() if isinstance(data.get("url"), str) else ""
+        parsed = urlparse(url)
+        if not url or parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return jsonify(error="url must be a valid http or https video link."), 400
+        stage = "downloading"
+        message = "Queued."
+
+    job = {
+        "id": job_id,
+        "kind": "download",
+        "state": "running",
+        "stage": stage,
+        "progress": 0.0,
+        "message": message,
+        "file": None,
+        "file_size": None,
+        "speed": None,
+        "time_left": None,
+        "cancel_event": threading.Event(),
+        "process": None,
+        "lock": threading.RLock(),
+    }
+    with jobs_lock:
+        jobs[job_id] = job
+    threading.Thread(target=download_work, args=(job_id, url, uploaded_path), daemon=True).start()
+    return jsonify(id=job_id, kind="download", state="running", stage=stage, progress=0.0), 202
+
+
 @app.route("/api/status/<job_id>", methods=["GET"])
 def status(job_id):
     with jobs_lock:
@@ -596,7 +750,8 @@ def status(job_id):
     if job is None:
         return jsonify(error="Unknown job id."), 404
     with job["lock"]:
-        return jsonify({key: job[key] for key in ("id", "state", "stage", "progress", "message", "file", "source_file")})
+        keys = ("id", "kind", "state", "stage", "progress", "message", "file", "source_file", "file_size", "speed", "time_left")
+        return jsonify({key: job.get(key) for key in keys})
 
 
 @app.route("/api/cancel/<job_id>", methods=["POST"])
@@ -636,6 +791,20 @@ def source_video(name):
     if not path.is_file():
         return jsonify(error="Source video not found."), 404
     return send_from_directory(OUT, name, mimetype="video/mp4", as_attachment=True)
+
+
+@app.route("/api/video/<name>", methods=["GET"])
+def full_video(name):
+    if Path(name).name != name or not re.fullmatch(r"[a-f0-9]{12}_full\.(mp4|mov|mkv|webm|avi)", name):
+        return jsonify(error="Invalid full video name."), 400
+    path = OUT / name
+    if not path.is_file():
+        return jsonify(error="Video not found."), 404
+    if time.time() - path.stat().st_mtime >= 60 * 60:
+        path.unlink(missing_ok=True)
+        return jsonify(error="Video has expired."), 404
+    mimetype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    return send_from_directory(OUT, name, mimetype=mimetype, as_attachment=True, download_name=name)
 
 
 if __name__ == "__main__":

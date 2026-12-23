@@ -11,7 +11,10 @@ const stages = [
 const aspectLabels = { vertical: 'Vertical 9:16', square: 'Square 1:1', portrait: 'Portrait 4:5', landscape: 'Landscape 16:9' };
 
 export default function ProgressCard({ status, settings, onCancel, cancelling }) {
-  const visibleStages = status?.stage === 'uploading' ? stages.slice(0, 1) : stages.slice(1);
+  const isFullDownload = status?.kind === 'download';
+  const visibleStages = isFullDownload
+    ? stages.filter((stage) => stage.id === (status?.stage === 'uploading' ? 'uploading' : 'downloading'))
+    : status?.stage === 'uploading' ? stages.slice(0, 1) : stages.slice(1);
   const activeIndex = visibleStages.findIndex((stage) => stage.id === status?.stage);
   const progress = Math.max(0, Math.min(100, Number(status?.progress) || 0));
 
@@ -20,7 +23,7 @@ export default function ProgressCard({ status, settings, onCancel, cancelling })
       <div className="mb-5 flex items-start justify-between gap-4">
         <div>
           <div className="eyebrow mb-2">IN PROGRESS</div>
-          <h2 className="text-lg font-semibold tracking-tight text-white">{status?.stage === 'uploading' ? 'Uploading your video' : 'Making your clip'}</h2>
+          <h2 className="text-lg font-semibold tracking-tight text-white">{isFullDownload ? 'Downloading full video' : status?.stage === 'uploading' ? 'Uploading your video' : 'Making your clip'}</h2>
           <p className="mt-1 text-sm text-slate-400">{status?.message || 'Getting things ready…'}</p>
         </div>
         <div className="progress-number">{Math.round(progress)}<span>%</span></div>
@@ -30,7 +33,14 @@ export default function ProgressCard({ status, settings, onCancel, cancelling })
         <div className="progress-fill" style={{ width: `${progress}%` }} />
       </div>
 
-      {settings && (
+      {isFullDownload && (status?.speed || status?.time_left) && (
+        <div className="mb-4 flex gap-3 text-xs text-slate-400">
+          {status?.speed && <span>Speed: {status.speed}</span>}
+          {status?.time_left && <span>Time left: {status.time_left}</span>}
+        </div>
+      )}
+
+      {!isFullDownload && settings && (
         <div className="mb-4 flex flex-wrap gap-2">
           <span className="settings-chip">{settings.clip_seconds}s</span>
           <span className="settings-chip">{aspectLabels[settings.aspect]}</span>

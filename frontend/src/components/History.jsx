@@ -36,13 +36,13 @@ export default function History({ clips, onPlay, onClear }) {
                 <span className="block truncate text-sm font-medium text-slate-200">{clip.title || 'Untitled clip'}</span>
                 <span className="mt-1 flex items-center gap-1 text-[11px] text-slate-500"><Clock3 size={11} /> {formatDate(clip.createdAt)}</span>
               </button>
-              <span className="hidden rounded-md border border-white/[.07] px-2 py-1 text-[10px] font-semibold tracking-wide text-slate-500 sm:inline-flex">9:16</span>
+              <span className="rounded-md border border-white/[.07] px-2 py-1 text-[10px] font-semibold tracking-wide text-slate-500">{clip.kind === 'full_video' ? 'Full video' : '9:16'}</span>
               {clip.sourceDownloadUrl && (
                 <a className="icon-button" href={clip.sourceDownloadUrl} download={clip.sourceFile} title="Download original video" aria-label={`Download original video for ${clip.file}`}>
                   <Video size={15} />
                 </a>
               )}
-              <a className="icon-button" href={clip.url} download={clip.file} title="Download clip" aria-label={`Download ${clip.file}`}>
+              <a className="icon-button" href={clip.url} download={clip.file} title={clip.kind === 'full_video' ? 'Download full video' : 'Download clip'} aria-label={`Download ${clip.file}`}>
                 <ArrowDownToLine size={15} />
               </a>
             </li>
