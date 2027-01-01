@@ -5,6 +5,7 @@ Clip Studio turns a video link or a video file on your computer into a short, ve
 ## Features
 
 - Start from a public video URL or upload an MP4, MOV, MKV, WebM, or AVI file. The upload limit is 2 GB.
+- Download the complete source video from a public URL or uploaded file without creating a clip. Download progress includes transfer speed and estimated time remaining; prepared full videos are removed after one hour.
 - Choose 15, 30, 45, or 60 seconds, or enter a custom duration from 1 to 180 seconds. The requested duration is limited to the source video's actual duration.
 - Export to one of four canvases:
 	- **Vertical 9:16:** 1080 × 1920
@@ -66,10 +67,12 @@ The frontend uses these Flask endpoints:
 | --- | --- |
 | `POST /api/start` | Start a URL-based job. JSON body includes `url`, `clip_seconds`, `aspect`, and `framing`. |
 | `POST /api/upload` | Start a file-based job. Send multipart form data with a `file` field plus `clip_seconds`, `aspect`, and `framing` fields. |
+| `POST /api/download` | Download a full video without clipping. Send a JSON `url` or multipart form data with a `file` field. |
 | `GET /api/status/<job_id>` | Read job state, stage, progress, and result filenames. |
 | `POST /api/cancel/<job_id>` | Request cancellation of an active job. |
 | `GET /api/clip/<name>` | Stream the finished MP4 clip. |
 | `GET /api/source/<name>` | Download a URL-based job's retained source file. |
+| `GET /api/video/<name>` | Download a prepared full video. Full-video files expire after one hour. |
 
 Settings accepted by both job-creation endpoints:
 

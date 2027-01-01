@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { cancelClipJob, clipUrl, getJobStatus, sourceDownloadUrl, startClipJob, uploadClipJob } from '../services/api.js';
+import {
+  cancelClipJob,
+  clipUrl,
+  getJobStatus,
+  sourceDownloadUrl,
+  startClipJob,
+  startDownloadJob,
+  uploadClipJob,
+  uploadDownloadJob,
+  videoUrl,
+} from '../services/api.js';
 
 function sourceTitle(url) {
   try {
@@ -23,6 +33,7 @@ export default function useClipMaker(onClipReady) {
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [currentClip, setCurrentClip] = useState(null);
+  const [currentDownload, setCurrentDownload] = useState(null);
   const onClipReadyRef = useRef(onClipReady);
   const sourceUrlRef = useRef('');
   const uploadRequestRef = useRef(null);
@@ -43,17 +54,34 @@ export default function useClipMaker(onClipReady) {
         setStatus(next);
 
         if (next.state === 'done' && next.file) {
-          const clip = {
-            file: next.file,
-            url: clipUrl(next.file),
-            sourceFile: next.source_file,
-            sourceDownloadUrl: next.source_file ? sourceDownloadUrl(next.source_file) : null,
-            title: sourceTitle(sourceUrlRef.current),
-            originalUrl: sourceUrlRef.current,
-            createdAt: new Date().toISOString(),
-          };
-          setCurrentClip(clip);
-          onClipReadyRef.current(clip);
+          if (next.kind === 'download') {
+            const download = {
+              kind: 'full_video',
+              file: next.file,
+              url: videoUrl(next.file),
+              title: sourceTitle(sourceUrlRef.current),
+              originalUrl: sourceUrlRef.current,
+              fileSize: next.file_size,
+              createdAt: new Date().toISOString(),
+            };
+            setCurrentDownload(download);
+            setCurrentClip(null);
+            onClipReadyRef.current(download);
+          } else {
+            const clip = {
+              kind: 'clip',
+              file: next.file,
+              url: clipUrl(next.file),
+              sourceFile: next.source_file,
+              sourceDownloadUrl: next.source_file ? sourceDownloadUrl(next.source_file) : null,
+              title: sourceTitle(sourceUrlRef.current),
+              originalUrl: sourceUrlRef.current,
+              createdAt: new Date().toISOString(),
+            };
+            setCurrentClip(clip);
+            setCurrentDownload(null);
+            onClipReadyRef.current(clip);
+          }
           setJobId(null);
           setCancelling(false);
         } else if (['error', 'cancelled'].includes(next.state)) {
@@ -88,6 +116,7 @@ export default function useClipMaker(onClipReady) {
     if ((!selectedFile && !sourceUrl) || jobId || uploading) return;
     setError('');
     setCurrentClip(null);
+    setCurrentDownload(null);
     setStatus(null);
     setCancelling(false);
     setUploadProgress(0);
@@ -118,6 +147,42 @@ export default function useClipMaker(onClipReady) {
     }
   }, [aspect, customSeconds, framing, jobId, lengthChoice, selectedFile, uploading, url]);
 
+  const startFullDownload = useCallback(async () => {
+    const sourceUrl = url.trim();
+    if ((!selectedFile && !sourceUrl) || jobId || uploading) return;
+    setError('');
+    setCurrentDownload(null);
+    setCurrentClip(null);
+    setStatus(null);
+    setCancelling(false);
+    setUploadProgress(0);
+    uploadCancelledRef.current = false;
+    sourceUrlRef.current = selectedFile ? selectedFile.name : sourceUrl;
+
+    try {
+      let result;
+      if (selectedFile) {
+        setStatus({ kind: 'download', stage: 'uploading', progress: 0, message: 'Uploading video…' });
+        setUploading(true);
+        result = await uploadDownloadJob(
+          selectedFile,
+          setUploadProgress,
+          (request) => { uploadRequestRef.current = request; },
+        );
+        uploadRequestRef.current = null;
+        setUploading(false);
+      } else {
+        result = await startDownloadJob(sourceUrl);
+      }
+      setStatus({ ...result, kind: 'download', message: 'Queued.' });
+      setJobId(result.id);
+    } catch (startError) {
+      uploadRequestRef.current = null;
+      setUploading(false);
+      if (!uploadCancelledRef.current) setError(startError.message || 'Could not start the download job.');
+    }
+  }, [jobId, selectedFile, uploading, url]);
+
   const cancelJob = useCallback(async () => {
     if (uploading && !cancelling) {
       uploadCancelledRef.current = true;
@@ -141,7 +206,13 @@ export default function useClipMaker(onClipReady) {
   }, [cancelling, jobId, uploading]);
 
   const selectClip = useCallback((clip) => {
-    setCurrentClip(clip);
+    if (clip.kind === 'full_video') {
+      setCurrentDownload(clip);
+      setCurrentClip(null);
+    } else {
+      setCurrentClip(clip);
+      setCurrentDownload(null);
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
@@ -170,10 +241,15 @@ export default function useClipMaker(onClipReady) {
     error,
     cancelling,
     currentClip,
+    currentDownload,
     isRunning: Boolean(jobId) || uploading,
     makeClip,
+    startFullDownload,
     cancelJob,
     selectClip,
-    dismissClip: () => setCurrentClip(null),
+    dismissClip: () => {
+      setCurrentClip(null);
+      setCurrentDownload(null);
+    },
   };
 }

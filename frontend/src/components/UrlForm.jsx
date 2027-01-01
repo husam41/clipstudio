@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUpRight, FileVideo2, Link2, Sparkles, X } from 'lucide-react';
+import { ArrowUpRight, Download, FileVideo2, Link2, Sparkles, X } from 'lucide-react';
 
 const aspectOptions = [
   { id: 'vertical', label: 'Vertical', ratio: '9:16', resolution: '1080 × 1920', use: 'Phones' },
@@ -8,7 +8,7 @@ const aspectOptions = [
   { id: 'landscape', label: 'Landscape', ratio: '16:9', resolution: '1920 × 1080', use: 'Laptops & movies' },
 ];
 
-export default function UrlForm({ url, setUrl, file, setFile, lengthChoice, setLengthChoice, customSeconds, setCustomSeconds, aspect, setAspect, framing, setFraming, onSubmit, disabled }) {
+export default function UrlForm({ url, setUrl, file, setFile, lengthChoice, setLengthChoice, customSeconds, setCustomSeconds, aspect, setAspect, framing, setFraming, onSubmit, onDownloadSubmit, disabled }) {
   const fileInputRef = useRef(null);
   const [fileIsWidescreen, setFileIsWidescreen] = useState(false);
   const customIsValid = Number(customSeconds) >= 1 && Number(customSeconds) <= 180;
@@ -127,11 +127,17 @@ export default function UrlForm({ url, setUrl, file, setFile, lengthChoice, setL
         </fieldset>
       )}
 
-      <button className="primary-button w-full" type="submit" disabled={disabled || (!file && !url.trim()) || (lengthChoice === 'custom' && !customIsValid)}>
-        {disabled ? <span className="button-spinner" /> : <Sparkles size={17} />}
-        <span>{disabled ? 'Working on your clip' : 'Make my clip'}</span>
-        {!disabled && <ArrowUpRight size={16} className="ml-auto opacity-70" />}
-      </button>
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <button className="primary-button w-full" type="submit" disabled={disabled || (!file && !url.trim()) || (lengthChoice === 'custom' && !customIsValid)}>
+          {disabled ? <span className="button-spinner" /> : <Sparkles size={17} />}
+          <span>{disabled ? 'Working' : 'Make my clip'}</span>
+          {!disabled && <ArrowUpRight size={16} className="ml-auto opacity-70" />}
+        </button>
+        <button className="secondary-action-button w-full" type="button" onClick={onDownloadSubmit} disabled={disabled || (!file && !url.trim())}>
+          <Download size={17} />
+          <span>Download full video</span>
+        </button>
+      </div>
       <p className="text-center text-xs text-slate-500">We’ll find a standout moment and format it for vertical video.</p>
     </form>
   );

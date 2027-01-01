@@ -1,9 +1,11 @@
 import json
 import math
+import mimetypes
 import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
@@ -44,6 +46,24 @@ jobs = {}
 jobs_lock = threading.Lock()
 model = None
 model_lock = threading.Lock()
+
+
+def cleanup_expired_files():
+    while True:
+        cutoff = time.time() - 60 * 60
+        try:
+            for path in OUT.iterdir():
+                try:
+                    if (path.is_file() or path.is_symlink()) and path.stat().st_mtime < cutoff:
+                        path.unlink(missing_ok=True)
+                except OSError:
+                    app.logger.exception("Failed to remove expired media file %s", path)
+        except OSError:
+            app.logger.exception("Could not scan media directory for expired files")
+        time.sleep(60)
+
+
+threading.Thread(target=cleanup_expired_files, daemon=True).start()
 
 HOOK = {"secret", "never", "nobody", "everyone", "truth", "mistake", "stop", "wait", "imagine", "why", "how", "biggest", "worst", "best", "shocking", "crazy", "insane", "unbelievable", "warning", "changed"}
 EMO = {"love", "hate", "afraid", "scared", "amazing", "incredible", "terrible", "angry", "cried", "laughed", "died", "won", "lost", "dream", "proud", "sorry", "thank", "wow"}
@@ -291,6 +311,218 @@ def probe_video_size(path):
     return int(streams[0]["width"]), int(streams[0]["height"])
 
 
+def probe_media(path):
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    streams = json.loads(result.stdout).get("streams", [])
+    video = next((stream for stream in streams if stream.get("codec_type") == "video"), None)
+    if video is None:
+        raise RuntimeError("The video has no usable video stream.")
+    audio_present = any(stream.get("codec_type") == "audio" for stream in streams)
+    pixel_format = video.get("pix_fmt", "")
+    transfer = (video.get("color_transfer") or "").lower()
+    primaries = (video.get("color_primaries") or "").lower()
+    has_hdr_side_data = any(
+        "mastering display" in str(item.get("side_data_type", "")).lower()
+        or "content light" in str(item.get("side_data_type", "")).lower()
+        for item in (video.get("side_data_list") or [])
+    )
+    is_hdr = transfer in {"smpte2084", "arib-std-b67"} or (primaries == "bt2020" and has_hdr_side_data)
+    needs_sdr_conversion = is_hdr or "10" in pixel_format or video.get("codec_name") == "av1"
+    return video, audio_present, is_hdr, needs_sdr_conversion
+
+
+def _normalized(values, low_percentile=20, high_percentile=95):
+    import numpy as np
+
+    if not values:
+        return []
+    low, high = np.percentile(values, [low_percentile, high_percentile])
+    if high - low < 1e-8:
+        return [0.0] * len(values)
+    return np.clip((np.asarray(values) - low) / (high - low), 0, 1).tolist()
+
+
+def analyze_audio(job, src, duration, audio_path):
+    import numpy as np
+
+    run_process(
+        job,
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn",
+            "-ac", "1", "-ar", "16000", "-acodec", "pcm_f32le",
+            "-f", "f32le", str(audio_path),
+        ],
+    )
+    samples = np.fromfile(audio_path, dtype="<f4")
+    if samples.size == 0:
+        raise RuntimeError("The source audio stream contains no samples.")
+    second_count = max(1, math.ceil(duration))
+    loudness = []
+    samples_per_second = 16000
+    for second in range(second_count):
+        chunk = samples[second * samples_per_second:(second + 1) * samples_per_second]
+        rms = float(np.sqrt(np.mean(chunk * chunk))) if chunk.size else 0.0
+        loudness.append(20 * math.log10(max(rms, 1e-7)))
+
+    peaks = _normalized(loudness, 20, 95)
+    jumps = _normalized([abs(loudness[i] - loudness[i - 1]) for i in range(1, len(loudness))] or [0.0])
+    jump_by_second = [0.0, *jumps] if len(loudness) > 1 else [0.0]
+    scores = [peaks[i] + 0.8 * jump_by_second[i] for i in range(len(peaks))]
+    for index in range(1, len(scores)):
+        scores[index - 1] = max(scores[index - 1], peaks[index] * 0.5)
+    return scores
+
+
+def analyze_picture(job, src, duration, frames_path):
+    import numpy as np
+
+    run_process(
+        job,
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(src),
+            "-vf", "fps=1,scale=160:90:flags=area,format=gray",
+            "-f", "rawvideo", str(frames_path),
+        ],
+    )
+    frame_size = 160 * 90
+    raw = np.fromfile(frames_path, dtype=np.uint8)
+    frames = raw[:len(raw) // frame_size * frame_size].reshape((-1, 90, 160))
+    second_count = max(1, math.ceil(duration))
+    motion = [0.0] * second_count
+    noise = [0.0] * second_count
+    if len(frames) > 1:
+        for index in range(1, min(len(frames), second_count + 1)):
+            previous = frames[index - 1].astype(np.float32)
+            current = frames[index].astype(np.float32)
+            motion[index - 1] = float(np.mean(np.abs(current - previous))) / 255.0
+            # High-frequency changes without broad motion/cuts are more likely to be visual noise.
+            local_average = (
+                current[1:-1, :-2] + current[1:-1, 2:]
+                + current[:-2, 1:-1] + current[2:, 1:-1]
+            ) / 4.0
+            noise[index - 1] = float(np.mean(np.abs(current[1:-1, 1:-1] - local_average))) / 255.0
+
+    cut_output = []
+    cut_pattern = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
+
+    def collect_cuts(line):
+        match = cut_pattern.search(line)
+        if match:
+            cut_output.append(float(match.group(1)))
+
+    run_process(
+        job,
+        [
+            "ffmpeg", "-v", "info", "-i", str(src),
+            "-vf", "select=gt(scene\\,0.1),showinfo", "-vsync", "vfr",
+            "-an", "-f", "null", "-",
+        ],
+        on_output=collect_cuts,
+    )
+
+    motion_scores = _normalized(motion, 20, 95)
+    noise_scores = _normalized(noise, 50, 95)
+    cut_scores = [0.0] * second_count
+    for cut_time in cut_output:
+        second = min(second_count - 1, max(0, int(cut_time)))
+        cut_scores[second] = 1.0
+    return [
+        max(0.0, 0.7 * motion_scores[index] + cut_scores[index] - 0.25 * noise_scores[index] * (1 - cut_scores[index]))
+        for index in range(second_count)
+    ]
+
+
+def select_viral_moment(job, src, duration, clip_seconds, segments, job_id, has_audio):
+    audio_path = OUT / f"{job_id}_audio.f32"
+    frames_path = OUT / f"{job_id}_frames.gray"
+    audio_available = has_audio
+    try:
+        try:
+            audio_scores = analyze_audio(job, src, duration, audio_path) if has_audio else []
+        except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
+            app.logger.warning("Audio analysis unavailable for job %s: %s", job_id, exc)
+            audio_scores = []
+            audio_available = False
+        picture_scores = analyze_picture(job, src, duration, frames_path)
+    finally:
+        audio_path.unlink(missing_ok=True)
+        frames_path.unlink(missing_ok=True)
+
+    # Keep a five-percent safety margin at both ends whenever the requested clip permits it.
+    min_start = duration * 0.05
+    max_start = duration - clip_seconds - duration * 0.05
+    if max_start < min_start:
+        midpoint = max(0.0, (duration - clip_seconds) / 2)
+        min_start = max_start = midpoint
+    candidates = {min_start, max_start}
+    cursor = math.ceil(min_start)
+    while cursor <= max_start:
+        candidates.add(float(cursor))
+        cursor += 1
+    candidates.update(
+        min(max_start, max(min_start, segment["start"]))
+        for segment in segments
+        if min_start <= segment["start"] <= max_start
+    )
+
+    best_score = -1.0
+    best_pick = (min_start + max_start) / 2
+    for start in sorted(candidates):
+        check_cancelled(job)
+        end = start + clip_seconds
+        inside = [segment for segment in segments if segment["start"] >= start and segment["end"] <= end]
+        speech_score = 0.0
+        if inside:
+            speech_score = sum(score(segment["text"]) for segment in inside) + 2.0 * score(inside[0]["text"])
+            spoken = sum(segment["end"] - segment["start"] for segment in inside)
+            speech_score *= 0.5 + spoken / clip_seconds
+
+        first_second = max(0, int(start))
+        last_second = min(math.ceil(duration), math.ceil(end))
+        audio_score = sum(audio_scores[first_second:last_second])
+        picture_score = sum(picture_scores[first_second:last_second])
+        total = speech_score + 1.2 * audio_score + picture_score
+        if total > best_score:
+            best_score, best_pick = total, start
+
+    if best_score <= 0:
+        best_pick = (min_start + max_start) / 2
+    if segments:
+        method = "Speech, sound and picture"
+    elif audio_available:
+        method = "No speech found, picked the moment by sound and picture"
+    else:
+        method = "No speech found, picked the moment by picture"
+    return best_pick, method
+
+
+def validate_clip_encoding(path):
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name,pix_fmt", "-of", "json", str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    streams = json.loads(result.stdout).get("streams", [])
+    if not streams or streams[0].get("codec_name") != "h264" or streams[0].get("pix_fmt") != "yuv420p":
+        codec = streams[0].get("codec_name", "unknown") if streams else "missing"
+        pixel_format = streams[0].get("pix_fmt", "unknown") if streams else "missing"
+        raise RuntimeError(
+            f"Clip compatibility check failed: expected H.264 video with yuv420p pixels, "
+            f"but ffprobe found codec={codec}, pixel format={pixel_format}."
+        )
+
+
 def extract_video_with_ytdlp(job, url, output_path):
     set_progress(job, "downloading", 0, "Downloading the video...")
 
@@ -347,6 +579,81 @@ def transcribe(job, src, duration):
         return output
 
 
+def download_work(job_id, url=None, uploaded_path=None):
+    with jobs_lock:
+        job = jobs[job_id]
+
+    try:
+        if uploaded_path is not None:
+            dst = OUT / f"{job_id}_full{uploaded_path.suffix.lower()}"
+            check_cancelled(job)
+            uploaded_path.rename(dst)
+            uploaded_path = None
+        else:
+            dst = OUT / f"{job_id}_full.mp4"
+            set_progress(job, "downloading", 0, "Downloading the full video...")
+
+            def update_download(output_line):
+                if not output_line.startswith("download:"):
+                    return
+                parts = output_line.removeprefix("download:").strip().split("|", 2)
+                try:
+                    progress = float(parts[0].strip().rstrip("%"))
+                except (IndexError, ValueError):
+                    return
+                with job["lock"]:
+                    job.update(
+                        speed=parts[1].strip() if len(parts) > 1 and parts[1].strip() else None,
+                        time_left=parts[2].strip() if len(parts) > 2 and parts[2].strip() else None,
+                    )
+                set_progress(job, "downloading", progress, f"Downloading: {progress:.1f}%")
+
+            run_process(
+                job,
+                [
+                    "yt-dlp",
+                    "--js-runtimes", "node",
+                    "-f", "bv*[height<=1080]+ba/b[height<=1080]",
+                    "--merge-output-format", "mp4",
+                    "--newline",
+                    "--progress-template", "download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+                    "-o", str(dst),
+                    url,
+                ],
+                on_output=update_download,
+            )
+
+        check_cancelled(job)
+        if not dst.is_file():
+            raise RuntimeError("The downloaded video could not be found.")
+        with job["lock"]:
+            job.update(
+                state="done",
+                stage="done",
+                progress=100.0,
+                file=dst.name,
+                file_size=dst.stat().st_size,
+                speed=None,
+                time_left=None,
+                message="Full video ready.",
+            )
+    except JobCancelled:
+        cleanup_files(job_id)
+        with job["lock"]:
+            job.update(state="cancelled", stage="cancelled", message="Job cancelled.")
+    except Exception as exc:
+        cleanup_files(job_id)
+        app.logger.exception("Download job %s failed", job_id)
+        with job["lock"]:
+            job.update(state="error", stage="error", message=str(exc) or "Download job failed.")
+    finally:
+        if uploaded_path is not None:
+            try:
+                uploaded_path.unlink(missing_ok=True)
+            except OSError:
+                app.logger.exception("Failed to remove uploaded video %s", uploaded_path)
+
+
 def work(job_id, url=None, uploaded_path=None):
     with jobs_lock:
         job = jobs[job_id]
@@ -367,15 +674,27 @@ def work(job_id, url=None, uploaded_path=None):
 
         duration = probe_duration(src)
         clip_seconds = min(requested_seconds, duration)
+        _source_video, has_audio, is_hdr, needs_sdr_conversion = probe_media(src)
         set_progress(job, "transcribing", 0, "Transcribing audio...")
-        segs = transcribe(job, src, duration)
+        if has_audio:
+            try:
+                segs = transcribe(job, src, duration)
+            except JobCancelled:
+                raise
+            except Exception as exc:
+                app.logger.warning("Speech transcription unavailable for job %s: %s", job_id, exc)
+                segs = []
+        else:
+            segs = []
         check_cancelled(job)
-        if not segs:
-            raise RuntimeError("No speech found in the video.")
 
-        set_progress(job, "picking", 0, f"Picking the best {clip_seconds:g} seconds...")
-        start = min(best_start(segs, clip_seconds), max(0.0, duration - clip_seconds))
-        set_progress(job, "picking", 100, "Clip window selected.")
+        set_progress(job, "picking", 0, f"Finding the best {clip_seconds:g} seconds by speech, sound and picture...")
+        start, selection_method = select_viral_moment(
+            job, src, duration, clip_seconds, segs, job_id, has_audio
+        )
+        with job["lock"]:
+            job["selection_method"] = selection_method
+        set_progress(job, "picking", 100, selection_method)
         check_cancelled(job)
 
         set_progress(job, "cutting", 0, f"Rendering {aspect} {clip_seconds:g}s clip ({framing})...")
@@ -434,7 +753,29 @@ def work(job_id, url=None, uploaded_path=None):
                 f"fade=t=in:st=0:d={fade_duration:.3f},fade=t=out:st={fade_out_start:.3f}:d={fade_duration:.3f}[outv]"
             )
             filter_args = ["-filter_complex", video_filter, "-map", "[outv]", "-map", "0:a?"]
+        sdr_filter = None
+        if needs_sdr_conversion:
+            sdr_filter = (
+                "zscale=transfer=linear:npl=100,format=gbrpf32le,"
+                "tonemap=tonemap=hable:desat=0,zscale=transfer=bt709:primaries=bt709:matrix=bt709"
+                if is_hdr else "zscale=transfer=bt709:primaries=bt709:matrix=bt709"
+            )
+        if sdr_filter:
+            if "-vf" in filter_args:
+                filter_args[filter_args.index("-vf") + 1] = f"{sdr_filter},{filter_args[filter_args.index('-vf') + 1]}"
+            else:
+                complex_index = filter_args.index("-filter_complex")
+                filter_args[complex_index + 1] = f"[0:v]{sdr_filter}[sdr];[sdr]{filter_args[complex_index + 1]}"
+        if "-vf" in filter_args:
+            filter_args[filter_args.index("-vf") + 1] += ",format=yuv420p"
+        else:
+            filter_complex_index = filter_args.index("-filter_complex")
+            filter_args[filter_complex_index + 1] += ";[outv]format=yuv420p[encodedv]"
+            filter_args[filter_args.index("-map") + 1] = "[encodedv]"
         audio_filter = f"afade=t=in:st=0:d={fade_duration:.3f},afade=t=out:st={fade_out_start:.3f}:d={fade_duration:.3f}"
+        stream_map = ["-map", "0:v:0"] if "-vf" in filter_args else []
+        if "-vf" in filter_args:
+            stream_map.extend(["-map", "0:a:0?"])
 
         run_process(
             job,
@@ -442,16 +783,21 @@ def work(job_id, url=None, uploaded_path=None):
                 "ffmpeg", "-y", "-loglevel", "error",
                 "-ss", str(start), "-i", str(src),
                 "-t", str(clip_seconds),
+                *stream_map,
                 *filter_args,
-                "-af", audio_filter,
-                "-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p", "-preset", "fast",
-                "-c:a", "aac", "-movflags", "+faststart",
+                *( ["-af", audio_filter] if has_audio else [] ),
+                "-c:v", "libx264", "-profile:v", "high", "-level:v", "4.1",
+                "-crf", "20", "-pix_fmt", "yuv420p", "-preset", "fast",
+                "-vsync", "cfr", "-r", "30",
+                "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100",
+                "-movflags", "+faststart",
                 "-progress", "pipe:1", "-nostats",
                 str(dst_path),
             ],
             on_output=update_cut,
         )
         check_cancelled(job)
+        validate_clip_encoding(dst_path)
         with job["lock"]:
             if job["cancel_event"].is_set():
                 raise JobCancelled()
@@ -461,7 +807,7 @@ def work(job_id, url=None, uploaded_path=None):
                 progress=100.0,
                 file=dst,
                 source_file=src.name if uploaded_path is None else None,
-                message=f"Done. The clip starts at {start:.1f} seconds.",
+                message=f"Done. {selection_method}. The clip starts at {start:.1f} seconds.",
             )
     except JobCancelled:
         cleanup_files(job_id)
@@ -524,6 +870,7 @@ def start():
     job_id = uuid.uuid4().hex[:12]
     job = {
         "id": job_id,
+        "kind": "clip",
         "state": "running",
         "stage": "downloading",
         "progress": 0.0,
@@ -570,6 +917,7 @@ def upload():
 
     job = {
         "id": job_id,
+        "kind": "clip",
         "state": "running",
         "stage": "transcribing",
         "progress": 0.0,
@@ -589,6 +937,63 @@ def upload():
     return jsonify(id=job_id, state="running", stage="transcribing", progress=0.0), 202
 
 
+@app.route("/api/download", methods=["POST"])
+def download_video():
+    job_id = uuid.uuid4().hex[:12]
+    uploaded_path = None
+    url = None
+
+    if request.files:
+        video = request.files.get("file")
+        if video is None or not video.filename:
+            return jsonify(error="Choose a video file to upload."), 400
+        extension = Path(video.filename).suffix.lower()
+        if extension not in ALLOWED_UPLOAD_EXTENSIONS:
+            allowed = ", ".join(sorted(ext.lstrip(".") for ext in ALLOWED_UPLOAD_EXTENSIONS))
+            return jsonify(error=f"Unsupported video type. Choose one of: {allowed}."), 415
+        uploaded_path = OUT / f"{job_id}_{uuid.uuid4().hex}_download{extension}"
+        try:
+            video.save(uploaded_path)
+        except OSError:
+            uploaded_path.unlink(missing_ok=True)
+            app.logger.exception("Could not save uploaded video for download job %s", job_id)
+            return jsonify(error="The video could not be saved. Please try again."), 500
+        stage = "uploading"
+        message = "Upload complete. Preparing your full video..."
+    else:
+        if not request.is_json:
+            return jsonify(error="Content-Type must be application/json or multipart/form-data."), 415
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            data = {}
+        url = data.get("url", "").strip() if isinstance(data.get("url"), str) else ""
+        parsed = urlparse(url)
+        if not url or parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return jsonify(error="url must be a valid http or https video link."), 400
+        stage = "downloading"
+        message = "Queued."
+
+    job = {
+        "id": job_id,
+        "kind": "download",
+        "state": "running",
+        "stage": stage,
+        "progress": 0.0,
+        "message": message,
+        "file": None,
+        "file_size": None,
+        "speed": None,
+        "time_left": None,
+        "cancel_event": threading.Event(),
+        "process": None,
+        "lock": threading.RLock(),
+    }
+    with jobs_lock:
+        jobs[job_id] = job
+    threading.Thread(target=download_work, args=(job_id, url, uploaded_path), daemon=True).start()
+    return jsonify(id=job_id, kind="download", state="running", stage=stage, progress=0.0), 202
+
+
 @app.route("/api/status/<job_id>", methods=["GET"])
 def status(job_id):
     with jobs_lock:
@@ -596,7 +1001,8 @@ def status(job_id):
     if job is None:
         return jsonify(error="Unknown job id."), 404
     with job["lock"]:
-        return jsonify({key: job[key] for key in ("id", "state", "stage", "progress", "message", "file", "source_file")})
+        keys = ("id", "kind", "state", "stage", "progress", "message", "file", "source_file", "file_size", "speed", "time_left", "selection_method")
+        return jsonify({key: job.get(key) for key in keys})
 
 
 @app.route("/api/cancel/<job_id>", methods=["POST"])
@@ -636,6 +1042,20 @@ def source_video(name):
     if not path.is_file():
         return jsonify(error="Source video not found."), 404
     return send_from_directory(OUT, name, mimetype="video/mp4", as_attachment=True)
+
+
+@app.route("/api/video/<name>", methods=["GET"])
+def full_video(name):
+    if Path(name).name != name or not re.fullmatch(r"[a-f0-9]{12}_full\.(mp4|mov|mkv|webm|avi)", name):
+        return jsonify(error="Invalid full video name."), 400
+    path = OUT / name
+    if not path.is_file():
+        return jsonify(error="Video not found."), 404
+    if time.time() - path.stat().st_mtime >= 60 * 60:
+        path.unlink(missing_ok=True)
+        return jsonify(error="Video has expired."), 404
+    mimetype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    return send_from_directory(OUT, name, mimetype=mimetype, as_attachment=True, download_name=name)
 
 
 if __name__ == "__main__":

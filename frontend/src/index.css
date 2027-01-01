@@ -105,6 +105,14 @@ button, a { -webkit-tap-highlight-color: transparent; }
 }
 .primary-button:not(:disabled):hover { filter: brightness(1.11); transform: translateY(-1px); box-shadow: 0 10px 28px rgba(99,64,225,.33), inset 0 1px rgba(255,255,255,.22); }
 .primary-button:disabled { cursor: not-allowed; opacity: .55; }
+.secondary-action-button {
+  display: inline-flex; min-height: 51px; align-items: center; justify-content: center; gap: 9px;
+  padding: 0 14px; border: 1px solid rgba(167,139,250,.22); border-radius: 13px;
+  background: rgba(139,92,246,.08); color: #ddd6fe; font-size: 13px; font-weight: 700;
+  transition: background .2s, border-color .2s, transform .2s;
+}
+.secondary-action-button:not(:disabled):hover { border-color: rgba(167,139,250,.42); background: rgba(139,92,246,.15); transform: translateY(-1px); }
+.secondary-action-button:disabled { cursor: not-allowed; opacity: .55; }
 .button-spinner { width: 16px; height: 16px; border: 2px solid rgba(255,255,255,.35); border-top-color: white; border-radius: 999px; animation: spin .75s linear infinite; }
 .progress-number { color: white; font-family: 'Manrope', sans-serif; font-size: 30px; font-weight: 700; letter-spacing: -.06em; line-height: 1; }
 .progress-number span { margin-left: 2px; color: #a78bfa; font-size: 15px; }
