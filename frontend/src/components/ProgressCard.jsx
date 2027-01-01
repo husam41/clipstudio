@@ -48,6 +48,12 @@ export default function ProgressCard({ status, settings, onCancel, cancelling })
         </div>
       )}
 
+      {!isFullDownload && status?.selection_method && (
+        <p className="mb-4 text-xs text-slate-400">
+          Moment selection: <span className="text-slate-200">{status.selection_method}</span>
+        </p>
+      )}
+
       <div className={`grid grid-cols-2 gap-2 ${visibleStages.length === 1 ? 'sm:grid-cols-1' : 'sm:grid-cols-4'}`}>
         {visibleStages.map((stage, index) => {
           const Icon = index < activeIndex ? Check : index === activeIndex ? LoaderCircle : Circle;
